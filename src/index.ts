@@ -16,6 +16,7 @@ import { normalizeTitle, extractSeasonNumber, inferExpectedMediaType, selectBest
 import { batchWithRetry } from './utils/retry.js';
 import { classifyAvailability, isActiveRequest, trackedSeasonNumbers } from './utils/availabilityClassifier.js';
 import { label as mediaStatusLabel, statusForQuality } from './utils/mediaStatus.js';
+import { buildRequestStatus, statusToolEnabled, RequestWithDownloads } from './utils/downloadStatus.js';
 import {
   SearchResult,
   SearchResultItem,
@@ -196,6 +197,41 @@ const keyValidation = validateApiKey(SEERR_API_KEY);
 if (!keyValidation.valid) {
   throw new Error(`Invalid SEERR_API_KEY: ${keyValidation.error}`);
 }
+
+/**
+ * Extra tool of this fork, listed only when ENABLE_REQUEST_STATUS_TOOL is true.
+ */
+const REQUEST_STATUS_TOOL = {
+  name: 'get_request_status',
+  description:
+    'Status of media requests with titles and live download progress (percent, size, time left, ETA), ' +
+    'read from Seerr, which tracks the Radarr/Sonarr download queues. ' +
+    'stage: awaiting_approval | declined | failed | searching (sent to Radarr/Sonarr, no release in the ' +
+    'download queue yet) | queued | downloading | importing | partially_available | available.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      requestIds: {
+        type: 'array',
+        items: { type: 'number' },
+        description: 'Specific request IDs. Omit to list recent requests.',
+      },
+      filter: {
+        type: 'string',
+        enum: ['all', 'pending', 'approved', 'available', 'processing', 'unavailable', 'failed'],
+        default: 'all',
+        description: 'Seerr request filter when listing',
+      },
+      take: { type: 'number', default: 20 },
+      skip: { type: 'number', default: 0 },
+      language: {
+        type: 'string',
+        default: 'en',
+        description: 'Language of titles, e.g. ru',
+      },
+    },
+  },
+};
 
 class OverseerrServer {
   private server: Server;
@@ -662,6 +698,7 @@ class OverseerrServer {
             required: ['serviceType'],
           },
         },
+        ...(statusToolEnabled() ? [REQUEST_STATUS_TOOL] : []),
       ],
     }));
 
@@ -680,6 +717,11 @@ class OverseerrServer {
             return await this.handleGetServices(request.params.arguments);
           case 'get_service_details':
             return await this.handleGetServiceDetails(request.params.arguments);
+          case 'get_request_status':
+            if (statusToolEnabled()) {
+              return await this.handleGetRequestStatus(request.params.arguments ?? {});
+            }
+            throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${request.params.name}`);
           default:
             throw new McpError(
               ErrorCode.MethodNotFound,
@@ -1399,6 +1441,72 @@ class OverseerrServer {
           `Unknown action: ${manageArgs.action}`
         );
     }
+  }
+
+  /**
+   * get_request_status: request + title + download progress, all from Seerr.
+   * Seerr fills media.downloadStatus from the Radarr/Sonarr queues itself.
+   */
+  private async handleGetRequestStatus(args: {
+    requestIds?: number[];
+    filter?: string;
+    take?: number;
+    skip?: number;
+    language?: string;
+  }) {
+    const language = args.language || 'en';
+    let requests: MediaRequest[];
+    let pageInfo: any;
+
+    if (args.requestIds && args.requestIds.length > 0) {
+      requests = await Promise.all(args.requestIds.map(id => this.client.getRequest(id)));
+    } else {
+      const data = await this.client.listRequests({
+        filter: args.filter || 'all',
+        take: args.take ?? 20,
+        skip: args.skip ?? 0,
+        sort: 'added',
+      });
+      requests = data.results;
+      pageInfo = data.pageInfo;
+    }
+
+    const titles = new Map<string, { title?: string; year?: string }>();
+    await Promise.all(
+      requests.map(async r => {
+        const type = ((r as any).type || (r.media as any).mediaType) === 'tv' ? 'tv' : 'movie';
+        const key = `${type}:${r.media.tmdbId}`;
+        if (titles.has(key)) return;
+        titles.set(key, {});
+        try {
+          const d = await this.client.getMediaDetails(type, r.media.tmdbId, { language });
+          const date = d.releaseDate || d.firstAirDate || '';
+          titles.set(key, { title: d.title || d.name, year: date ? date.slice(0, 4) : undefined });
+        } catch (error) {
+          console.error(`[WARN] get_request_status: no title for ${key}: ${(error as Error).message}`);
+        }
+      })
+    );
+
+    const records = requests.map(r => {
+      const type = ((r as any).type || (r.media as any).mediaType) === 'tv' ? 'tv' : 'movie';
+      return buildRequestStatus(r as unknown as RequestWithDownloads, titles.get(`${type}:${r.media.tmdbId}`));
+    });
+
+    const byStage: Record<string, number> = {};
+    records.forEach(r => {
+      byStage[r.stage] = (byStage[r.stage] || 0) + 1;
+    });
+    console.error(
+      `[INFO] get_request_status: ${records.length} request(s), stages ${JSON.stringify(byStage)}`
+    );
+
+    return {
+      content: [{
+        type: 'text',
+        text: JSON.stringify({ byStage, results: records, ...(pageInfo ? { pageInfo } : {}) }, null, 2),
+      }],
+    };
   }
 
   private async handleGetRequest(args: ManageRequestsArgs) {
