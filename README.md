@@ -5,6 +5,11 @@
 [![Version](https://img.shields.io/badge/version-2.3.1-blue.svg)](https://github.com/jhomen368/overseerr-mcp)
 [![PayPal](https://img.shields.io/badge/Donate-PayPal-blue.svg)](https://www.paypal.com/donate?hosted_button_id=PBRD7FXKSKAD2)
 
+> **Fork `lnking81/overseerr-mcp`.** Adds one opt-in tool, `get_request_status` (see
+> [Request status](#request-status-fork-only)). With `ENABLE_REQUEST_STATUS_TOOL` unset the server behaves
+> exactly like upstream. Image: `ghcr.io/lnking81/overseerr-mcp:latest` (built from `main` by
+> `.github/workflows/fork-image.yml`).
+
 > **A [Model Context Protocol](https://modelcontextprotocol.io) (MCP) server for Overseerr and Seerr (the unified successor) that enables AI assistants to search, request, and manage media through the Model Context Protocol.**
 
 ## 🎯 Key Features
@@ -42,6 +47,7 @@
 | **get_media_details** | Get media info | Batch lookup, flexible detail levels (basic/standard/full) |
 | **get_services** | List Radarr/Sonarr servers | Discover server IDs, active defaults, 4K status |
 | **get_service_details** | Get server config | Quality profiles, root folders, tags per server |
+| **get_request_status** | Request progress (fork, opt-in) | Title, stage, download percent, size, time left, ETA |
 
 ## 📋 Prerequisites
 
@@ -278,7 +284,33 @@ CACHE_SERVICEDETAILS_TTL=600000     # Service details cache: 10 min
 REQUIRE_MULTI_SEASON_CONFIRM=true   # Confirm >24 episodes
 HTTP_MODE=false                      # Enable HTTP transport
 PORT=8085                            # HTTP server port
+ENABLE_REQUEST_STATUS_TOOL=false     # Fork: list the get_request_status tool
 ```
+
+### Request status (fork only)
+
+`ENABLE_REQUEST_STATUS_TOOL=true` adds the tool `get_request_status`. Seerr already polls the
+Radarr/Sonarr download queues every minute and stores the result on each media object
+(`downloadStatus`, `downloadStatus4k`); upstream drops it from every tool response. The new tool
+returns, per request: title and year (in `language`), `stage`, request and media status, and every
+download with percent, size, size left, time left and ETA. It needs only the Seerr API key, no access
+to Radarr, Sonarr or the torrent client.
+
+Arguments: `requestIds` (specific requests) or `filter`/`take`/`skip` (recent requests), `language`.
+
+| stage | meaning |
+|---|---|
+| `awaiting_approval` | request waits for an admin |
+| `declined` / `failed` | request declined / Seerr could not send it to Radarr/Sonarr |
+| `searching` | sent to Radarr/Sonarr, nothing in the download queue (no release found yet, or not released) |
+| `queued` | release grabbed, waiting in the download client |
+| `downloading` | at least one download is active |
+| `importing` | downloads at 100%, waiting for import |
+| `partially_available` | part is in the library, nothing downloading |
+| `available` | in the library |
+
+Every call logs one line to stderr: `[INFO] get_request_status: N request(s), stages {...}`.
+Data is as fresh as Seerr's Download Sync job (1 min) plus the request cache (`CACHE_REQUESTS_TTL`).
 
 ## 📚 Documentation
 
